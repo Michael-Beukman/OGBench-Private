@@ -140,9 +140,11 @@ class RunningMeanStd(flax.struct.PyTreeNode):
         return self.replace(mean=new_mean, var=new_var, count=total_count)
 
 
-class GCActor(nn.Module):
-    """Goal-conditioned actor.
+class GCActorLeo(nn.Module):
+    """
+    Adds a separate policy head for each goal.
 
+    Goal-conditioned actor.
     Attributes:
         hidden_dims: Hidden layer dimensions.
         action_dim: Action dimension.
@@ -164,12 +166,14 @@ class GCActor(nn.Module):
     const_std: bool = True
     final_fc_init_scale: float = 1e-2
     gc_encoder: nn.Module = None
+    num_goals: int = None
 
     def setup(self):
+        assert self.num_goals is not None
         self.actor_net = MLP(self.hidden_dims, activate_final=True)
-        self.mean_net = nn.Dense(self.action_dim, kernel_init=default_init(self.final_fc_init_scale))
+        self.mean_net = nn.Dense(self.num_goals * self.action_dim, kernel_init=default_init(self.final_fc_init_scale))
         if self.state_dependent_std:
-            self.log_std_net = nn.Dense(self.action_dim, kernel_init=default_init(self.final_fc_init_scale))
+            self.log_std_net = nn.Dense(self.num_goals * self.action_dim, kernel_init=default_init(self.final_fc_init_scale))
         else:
             if not self.const_std:
                 self.log_stds = self.param('log_stds', nn.initializers.zeros, (self.action_dim,))
@@ -189,6 +193,9 @@ class GCActor(nn.Module):
             goal_encoded: Whether the goals are already encoded.
             temperature: Scaling factor for the standard deviation.
         """
+        print("TODO(MB)")
+        goals = None
+        assert goals is None and self.gc_encoder is None
         if self.gc_encoder is not None:
             inputs = self.gc_encoder(observations, goals, goal_encoded=goal_encoded)
         else:
@@ -209,7 +216,8 @@ class GCActor(nn.Module):
 
         log_stds = jnp.clip(log_stds, self.log_std_min, self.log_std_max)
 
-        distribution = distrax.MultivariateNormalDiag(loc=means, scale_diag=jnp.exp(log_stds) * temperature)
+        shape_to_use = means.shape[:-1] + (self.num_goals, -1)
+        distribution = distrax.MultivariateNormalDiag(loc=means.reshape(shape_to_use), scale_diag=jnp.exp(log_stds.reshape(shape_to_use)) * temperature)
         if self.tanh_squash:
             distribution = TransformedWithMode(distribution, distrax.Block(distrax.Tanh(), ndims=1))
 
@@ -266,8 +274,11 @@ class GCDiscreteActor(nn.Module):
         return distribution
 
 
-class GCValue(nn.Module):
-    """Goal-conditioned value/critic function.
+class GCValueLeo(nn.Module):
+    """
+    Adds the LEO multi head output
+
+    Goal-conditioned value/critic function.
 
     This module can be used for both value V(s, g) and critic Q(s, a, g) functions.
 
@@ -282,12 +293,14 @@ class GCValue(nn.Module):
     layer_norm: bool = True
     ensemble: bool = True
     gc_encoder: nn.Module = None
+    num_goals: int = None
 
     def setup(self):
+        assert self.num_goals is not None
         mlp_module = MLP
         if self.ensemble:
             mlp_module = ensemblize(mlp_module, 2)
-        value_net = mlp_module((*self.hidden_dims, 1), activate_final=False, layer_norm=self.layer_norm)
+        value_net = mlp_module((*self.hidden_dims, self.num_goals), activate_final=False, layer_norm=self.layer_norm)
 
         self.value_net = value_net
 
@@ -299,6 +312,9 @@ class GCValue(nn.Module):
             goals: Goals (optional).
             actions: Actions (optional).
         """
+        print("TODO(MB)")
+        goals = None
+        assert goals is None
         if self.gc_encoder is not None:
             inputs = [self.gc_encoder(observations, goals)]
         else:
@@ -309,12 +325,17 @@ class GCValue(nn.Module):
             inputs.append(actions)
         inputs = jnp.concatenate(inputs, axis=-1)
 
-        v = self.value_net(inputs).squeeze(-1)
+        # v = self.value_net(inputs).squeeze(-1)
+
+        # For LEO, we do not squeeze since the last dimension is a vector.
+        v = self.value_net(inputs)
+
+        v = jax.nn.sigmoid(v)
 
         return v
 
 
-class GCDiscreteCritic(GCValue):
+class GCDiscreteCritic(GCValueLeo):
     """Goal-conditioned critic for discrete actions."""
 
     action_dim: int = None

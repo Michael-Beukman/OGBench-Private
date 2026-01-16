@@ -7,10 +7,15 @@ import jax.numpy as jnp
 def get_min_and_max_env_coords(env_name):
     if env_name == "antmaze-medium-navigate-v0":
         # TODO
-        return jnp.array([0.0, 0.0]), jnp.array([16.0, 16.0])
+        return jnp.array([0.0, 0.0]), jnp.array([32.0, 32.0])
     else:
         raise ValueError(f"Unknown environment name: {env_name}")
 
+def get_goal_indices(env_name):
+    if env_name == "antmaze-medium-navigate-v0":
+        return jnp.array([0, 1]) # first two positions are X, Y
+    else:
+        raise ValueError(f"Unknown environment name: {env_name}")
 
 def get_max_env_distance(env_name):
     min_coord, max_coord = get_min_and_max_env_coords(env_name)

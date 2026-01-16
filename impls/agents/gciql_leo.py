@@ -8,10 +8,13 @@ import ml_collections
 import optax
 from utils.encoders import GCEncoder, encoder_modules
 from utils.flax_utils import ModuleDict, TrainState, nonpytree_field
-from utils.networks import GCActor, GCDiscreteActor, GCDiscreteCritic, GCValue
+from agents.leo.leo_networks import GCActorLeo, GCValueLeo
+import distrax
+
+from agents.leo.discrete_goals import get_all_goal_distances, get_all_goals, get_goal_index, get_max_env_distance, get_goal_indices
 
 
-class GCIQLAgent(flax.struct.PyTreeNode):
+class GCIQLLeoAgent(flax.struct.PyTreeNode):
     """Goal-conditioned implicit Q-learning (GCIQL) agent.
 
     This implementation supports both AWR (actor_loss='awr') and DDPG+BC (actor_loss='ddpgbc') for the actor loss.
@@ -27,7 +30,31 @@ class GCIQLAgent(flax.struct.PyTreeNode):
         weight = jnp.where(adv >= 0, expectile, (1 - expectile))
         return weight * (diff**2)
 
+
+    def calc_leo_rewards(self, batch, ):
+        """Computes the vector of rewards for leo, based on the delta of distances."""
+        all_goals = get_all_goals(self.config["env_name"], self.config["leo_grid_size"])
+        goal_indices = get_goal_indices(self.config['env_name'])
+        solved_goals = batch['observations'][:, goal_indices]
+        next_solved_goals = batch['next_observations'][:, goal_indices]
+        solved_goals_2d = solved_goals[:, :2]
+        next_solved_goals_2d = next_solved_goals[:, :2]
+
+        prev_distances = jax.vmap(get_all_goal_distances, in_axes=(0, None))(
+            solved_goals_2d, all_goals
+        )
+        next_distances = jax.vmap(get_all_goal_distances, in_axes=(0, None))(
+            next_solved_goals_2d, all_goals
+        )
+
+        distance_deltas = prev_distances - next_distances
+        distance_deltas /= get_max_env_distance(self.config['env_name'])
+
+        distance_deltas = jnp.clip(distance_deltas, a_min=-1.0, a_max=1.0)
+        return distance_deltas
+
     def value_loss(self, batch, grad_params):
+        # For leo, (I think) this is the same, since we are not referring to the rewards at all. The value and Q are both batched already
         """Compute the IQL value loss."""
         q1, q2 = self.network.select('target_critic')(batch['observations'], batch['value_goals'], batch['actions'])
         q = jnp.minimum(q1, q2)
@@ -44,7 +71,8 @@ class GCIQLAgent(flax.struct.PyTreeNode):
     def critic_loss(self, batch, grad_params):
         """Compute the IQL critic loss."""
         next_v = self.network.select('value')(batch['next_observations'], batch['value_goals'])
-        q = batch['rewards'] + self.config['discount'] * batch['masks'] * next_v
+        leo_rewards = self.calc_leo_rewards(batch)
+        q = leo_rewards + jnp.expand_dims(self.config['discount'] * batch['masks'], -1) * next_v
 
         q1, q2 = self.network.select('critic')(
             batch['observations'], batch['value_goals'], batch['actions'], params=grad_params
@@ -60,25 +88,28 @@ class GCIQLAgent(flax.struct.PyTreeNode):
 
     def actor_loss(self, batch, grad_params, rng=None):
         """Compute the actor loss (AWR or DDPG+BC)."""
+        all_goals = get_all_goals(self.config['env_name'], self.config['leo_grid_size'])
+        num_goals = all_goals.shape[0]
         if self.config['actor_loss'] == 'awr':
+            assert False
             # AWR loss.
             v = self.network.select('value')(batch['observations'], batch['actor_goals'])
-            q1, q2 = self.network.select('critic')(batch['observations'], batch['actor_goals'], batch['actions'])
-            q = jnp.minimum(q1, q2)
-            adv = q - v
+            q1_all, q2_all = self.network.select('critic')(batch['observations'], batch['actor_goals'], batch['actions'])
+            q_all = jnp.minimum(q1_all, q2_all)
+            adv = q_all - v
 
             exp_a = jnp.exp(adv * self.config['alpha'])
             exp_a = jnp.minimum(exp_a, 100.0)
 
             dist = self.network.select('actor')(batch['observations'], batch['actor_goals'], params=grad_params)
-            log_prob = dist.log_prob(batch['actions'])
+            log_prob_all = dist.log_prob(batch['actions'])
 
-            actor_loss = -(exp_a * log_prob).mean()
+            actor_loss = -(exp_a * log_prob_all).mean()
 
             actor_info = {
                 'actor_loss': actor_loss,
                 'adv': adv.mean(),
-                'bc_log_prob': log_prob.mean(),
+                'bc_log_prob': log_prob_all.mean(),
             }
             if not self.config['discrete']:
                 actor_info.update(
@@ -95,17 +126,28 @@ class GCIQLAgent(flax.struct.PyTreeNode):
 
             dist = self.network.select('actor')(batch['observations'], batch['actor_goals'], params=grad_params)
             if self.config['const_std']:
-                q_actions = jnp.clip(dist.mode(), -1, 1)
+                q_actions_all = jnp.clip(dist.mode(), -1, 1)
             else:
-                q_actions = jnp.clip(dist.sample(seed=rng), -1, 1)
-            q1, q2 = self.network.select('critic')(batch['observations'], batch['actor_goals'], q_actions)
-            q = jnp.minimum(q1, q2)
+                q_actions_all = jnp.clip(dist.sample(seed=rng), -1, 1)
+
+            def _log_prob(scale_diag, loc, sample):
+                return distrax.MultivariateNormalDiag(
+                    loc=loc,
+                    scale_diag=scale_diag
+                ).log_prob(sample)
+
+            log_prob_all = jax.vmap(_log_prob, in_axes=(1, 1, None), out_axes=1)(dist._scale_diag, dist.loc, batch['actions'])
+            
+            
+            q_both_all_all = jax.vmap(self.network.select('critic'), (None, None, 1), out_axes=2)(batch['observations'], batch['actor_goals'], q_actions_all)
+            q_both_all = q_both_all_all[:, :, jnp.arange(num_goals), jnp.arange(num_goals)]
+            q1_all, q2_all = q_both_all
+            q_all = jnp.minimum(q1_all, q2_all)
 
             # Normalize Q values by the absolute mean to make the loss scale invariant.
-            q_loss = -q.mean() / jax.lax.stop_gradient(jnp.abs(q).mean() + 1e-6)
-            log_prob = dist.log_prob(batch['actions'])
+            q_loss = -q_all.mean() / jax.lax.stop_gradient(jnp.abs(q_all).mean() + 1e-6)
 
-            bc_loss = -(self.config['alpha'] * log_prob).mean()
+            bc_loss = -(self.config['alpha'] * log_prob_all).mean()
 
             actor_loss = q_loss + bc_loss
 
@@ -113,10 +155,10 @@ class GCIQLAgent(flax.struct.PyTreeNode):
                 'actor_loss': actor_loss,
                 'q_loss': q_loss,
                 'bc_loss': bc_loss,
-                'q_mean': q.mean(),
-                'q_abs_mean': jnp.abs(q).mean(),
-                'bc_log_prob': log_prob.mean(),
-                'mse': jnp.mean((dist.mode() - batch['actions']) ** 2),
+                'q_mean': q_all.mean(),
+                'q_abs_mean': jnp.abs(q_all).mean(),
+                'bc_log_prob': log_prob_all.mean(),
+                # 'mse': jnp.mean((dist.mode() - batch['actions']) ** 2),
                 'std': jnp.mean(dist.scale_diag),
             }
         else:
@@ -177,6 +219,13 @@ class GCIQLAgent(flax.struct.PyTreeNode):
         """Sample actions from the actor."""
         dist = self.network.select('actor')(observations, goals, temperature=temperature)
         actions = dist.sample(seed=seed)
+        assert len(goals.shape) == 1, "Must be a single goal"
+        goal_index = get_goal_index(self.config["env_name"], self.config["leo_grid_size"], goals[:2])
+
+        def _index_single_env_action(all_action, goal_index):
+            return all_action[goal_index]
+        
+        actions = _index_single_env_action(actions, goal_index)
         if not self.config['discrete']:
             actions = jnp.clip(actions, -1, 1)
         return actions
@@ -209,20 +258,26 @@ class GCIQLAgent(flax.struct.PyTreeNode):
         # Define encoders.
         encoders = dict()
         if config['encoder'] is not None:
+            assert False
             encoder_module = encoder_modules[config['encoder']]
             encoders['value'] = GCEncoder(concat_encoder=encoder_module())
             encoders['critic'] = GCEncoder(concat_encoder=encoder_module())
             encoders['actor'] = GCEncoder(concat_encoder=encoder_module())
 
+        all_goals = get_all_goals(config["env_name"], config["leo_grid_size"])
+        num_goals = all_goals.shape[0]
+
         # Define value and actor networks.
-        value_def = GCValue(
+        value_def = GCValueLeo(
             hidden_dims=config['value_hidden_dims'],
             layer_norm=config['layer_norm'],
             ensemble=False,
             gc_encoder=encoders.get('value'),
+            num_goals=num_goals
         )
 
         if config['discrete']:
+            assert False
             critic_def = GCDiscreteCritic(
                 hidden_dims=config['value_hidden_dims'],
                 layer_norm=config['layer_norm'],
@@ -231,26 +286,29 @@ class GCIQLAgent(flax.struct.PyTreeNode):
                 action_dim=action_dim,
             )
         else:
-            critic_def = GCValue(
+            critic_def = GCValueLeo(
                 hidden_dims=config['value_hidden_dims'],
                 layer_norm=config['layer_norm'],
                 ensemble=True,
                 gc_encoder=encoders.get('critic'),
+                num_goals=num_goals
             )
 
         if config['discrete']:
+            assert False
             actor_def = GCDiscreteActor(
                 hidden_dims=config['actor_hidden_dims'],
                 action_dim=action_dim,
                 gc_encoder=encoders.get('actor'),
             )
         else:
-            actor_def = GCActor(
+            actor_def = GCActorLeo(
                 hidden_dims=config['actor_hidden_dims'],
                 action_dim=action_dim,
                 state_dependent_std=False,
                 const_std=config['const_std'],
                 gc_encoder=encoders.get('actor'),
+                num_goals=num_goals
             )
 
         network_info = dict(
@@ -277,7 +335,7 @@ def get_config():
     config = ml_collections.ConfigDict(
         dict(
             # Agent hyperparameters.
-            agent_name='gciql',  # Agent name.
+            agent_name='gciql_leo',  # Agent name.
             lr=3e-4,  # Learning rate.
             batch_size=1024,  # Batch size.
             actor_hidden_dims=(512, 512, 512),  # Actor network hidden dimensions.
@@ -304,6 +362,8 @@ def get_config():
             gc_negative=True,  # Whether to use '0 if s == g else -1' (True) or '1 if s == g else 0' (False) as reward.
             p_aug=0.0,  # Probability of applying image augmentation.
             frame_stack=ml_collections.config_dict.placeholder(int),  # Number of frames to stack.
+
+            leo_grid_size=8
         )
     )
     return config

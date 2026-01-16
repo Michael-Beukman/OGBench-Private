@@ -57,6 +57,7 @@ def main(_):
     config = FLAGS.agent
     env, train_dataset, val_dataset = make_env_and_datasets(FLAGS.env_name, frame_stack=config['frame_stack'])
 
+    config["env_name"] = FLAGS.env_name
     dataset_class = {
         'GCDataset': GCDataset,
         'HGCDataset': HGCDataset,
