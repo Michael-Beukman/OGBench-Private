@@ -22,6 +22,7 @@ class GCIQLLeoAgent(flax.struct.PyTreeNode):
 
     rng: Any
     network: Any
+    all_goals: Any
     config: Any = nonpytree_field()
 
     @staticmethod
@@ -33,7 +34,6 @@ class GCIQLLeoAgent(flax.struct.PyTreeNode):
 
     def calc_leo_rewards(self, batch, ):
         """Computes the vector of rewards for leo, based on the delta of distances."""
-        all_goals = get_all_goals(self.config["env_name"], self.config["leo_grid_size"])
         goal_indices = get_goal_indices(self.config['env_name'])
         solved_goals = batch['observations'][:, goal_indices]
         next_solved_goals = batch['next_observations'][:, goal_indices]
@@ -41,17 +41,17 @@ class GCIQLLeoAgent(flax.struct.PyTreeNode):
         next_solved_goals_2d = next_solved_goals[:, :2]
 
         prev_distances = jax.vmap(get_all_goal_distances, in_axes=(0, None))(
-            solved_goals_2d, all_goals
+            solved_goals_2d, self.all_goals
         )
         next_distances = jax.vmap(get_all_goal_distances, in_axes=(0, None))(
-            next_solved_goals_2d, all_goals
+            next_solved_goals_2d, self.all_goals
         )
 
         distance_deltas = prev_distances - next_distances
         distance_deltas /= get_max_env_distance(self.config['env_name'])
 
         distance_deltas = jnp.clip(distance_deltas, a_min=-1.0, a_max=1.0)
-        return distance_deltas
+        return distance_deltas #* 0.5 + 0.5 * (next_distances < 2)
 
     def value_loss(self, batch, grad_params):
         # For leo, (I think) this is the same, since we are not referring to the rewards at all. The value and Q are both batched already
@@ -88,8 +88,7 @@ class GCIQLLeoAgent(flax.struct.PyTreeNode):
 
     def actor_loss(self, batch, grad_params, rng=None):
         """Compute the actor loss (AWR or DDPG+BC)."""
-        all_goals = get_all_goals(self.config['env_name'], self.config['leo_grid_size'])
-        num_goals = all_goals.shape[0]
+        num_goals = self.all_goals.shape[0]
         if self.config['actor_loss'] == 'awr':
             assert False
             # AWR loss.
@@ -132,14 +131,15 @@ class GCIQLLeoAgent(flax.struct.PyTreeNode):
 
             def _log_prob(scale_diag, loc, sample):
                 return distrax.MultivariateNormalDiag(
+                    scale_diag=scale_diag,
                     loc=loc,
-                    scale_diag=scale_diag
                 ).log_prob(sample)
 
             log_prob_all = jax.vmap(_log_prob, in_axes=(1, 1, None), out_axes=1)(dist._scale_diag, dist.loc, batch['actions'])
             
             
             q_both_all_all = jax.vmap(self.network.select('critic'), (None, None, 1), out_axes=2)(batch['observations'], batch['actor_goals'], q_actions_all)
+            # (n critics, batch, num_goals, num_goals)
             q_both_all = q_both_all_all[:, :, jnp.arange(num_goals), jnp.arange(num_goals)]
             q1_all, q2_all = q_both_all
             q_all = jnp.minimum(q1_all, q2_all)
@@ -150,6 +150,15 @@ class GCIQLLeoAgent(flax.struct.PyTreeNode):
             bc_loss = -(self.config['alpha'] * log_prob_all).mean()
 
             actor_loss = q_loss + bc_loss
+            
+            
+
+            # compute MSE
+            goal_indexes = jax.vmap(get_goal_index, (None, None, 0))(self.config["env_name"], self.config["leo_grid_size"], batch['actor_goals'][..., :2])
+
+            def _index_single_env_action(all_action, goal_index):
+                return all_action[goal_index]
+            indexed_actions = jax.vmap(_index_single_env_action, (0, 0))(dist.mode(), goal_indexes)
 
             return actor_loss, {
                 'actor_loss': actor_loss,
@@ -158,7 +167,7 @@ class GCIQLLeoAgent(flax.struct.PyTreeNode):
                 'q_mean': q_all.mean(),
                 'q_abs_mean': jnp.abs(q_all).mean(),
                 'bc_log_prob': log_prob_all.mean(),
-                # 'mse': jnp.mean((dist.mode() - batch['actions']) ** 2),
+                'mse': jnp.mean((indexed_actions - batch['actions']) ** 2),
                 'std': jnp.mean(dist.scale_diag),
             }
         else:
@@ -328,7 +337,7 @@ class GCIQLLeoAgent(flax.struct.PyTreeNode):
         params = network_params
         params['modules_target_critic'] = params['modules_critic']
 
-        return cls(rng, network=network, config=flax.core.FrozenDict(**config))
+        return cls(rng, network=network, config=flax.core.FrozenDict(**config), all_goals=all_goals)
 
 
 def get_config():
