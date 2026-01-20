@@ -330,7 +330,8 @@ class GCValueLeo(nn.Module):
         # For LEO, we do not squeeze since the last dimension is a vector.
         v = self.value_net(inputs)
 
-        v = jax.nn.sigmoid(v)
+        # v = jax.nn.sigmoid(v)
+        v = jnp.tanh(v)
 
         return v
 
