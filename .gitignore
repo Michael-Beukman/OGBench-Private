@@ -7,3 +7,6 @@ dist/
 .idea/
 .ruff_cache/
 exp/
+.cache*
+wandb
+wandb_key

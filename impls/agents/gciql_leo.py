@@ -40,6 +40,18 @@ class GCIQLLeoAgent(flax.struct.PyTreeNode):
         solved_goals_2d = solved_goals[:, :2]
         next_solved_goals_2d = next_solved_goals[:, :2]
 
+        solved_goal_indexes = jax.vmap(get_goal_index, in_axes=(None, None, 0))(
+            self.config['env_name'], self.config['leo_grid_size'], solved_goals_2d
+        )   
+        batch_size = solved_goal_indexes.shape[0]
+        all_successes = jnp.zeros((batch_size, self.all_goals.shape[0]))
+        all_successes = all_successes.at[
+            jnp.arange(batch_size), solved_goal_indexes
+        ].set(1.0)
+        
+        if self.config['reward_mode'] == 'sparse':
+            return all_successes
+
         prev_distances = jax.vmap(get_all_goal_distances, in_axes=(0, None))(
             solved_goals_2d, self.all_goals
         )
@@ -90,19 +102,24 @@ class GCIQLLeoAgent(flax.struct.PyTreeNode):
         """Compute the actor loss (AWR or DDPG+BC)."""
         num_goals = self.all_goals.shape[0]
         if self.config['actor_loss'] == 'awr':
-            assert False
             # AWR loss.
-            v = self.network.select('value')(batch['observations'], batch['actor_goals'])
+            v_all = self.network.select('value')(batch['observations'], batch['actor_goals'])
             q1_all, q2_all = self.network.select('critic')(batch['observations'], batch['actor_goals'], batch['actions'])
             q_all = jnp.minimum(q1_all, q2_all)
-            adv = q_all - v
+            adv = q_all - v_all
 
             exp_a = jnp.exp(adv * self.config['alpha'])
             exp_a = jnp.minimum(exp_a, 100.0)
 
             dist = self.network.select('actor')(batch['observations'], batch['actor_goals'], params=grad_params)
-            log_prob_all = dist.log_prob(batch['actions'])
+            def _log_prob(scale_diag, loc, sample):
+                return distrax.MultivariateNormalDiag(
+                    scale_diag=scale_diag,
+                    loc=loc,
+                ).log_prob(sample)
 
+            log_prob_all = jax.vmap(_log_prob, in_axes=(1, 1, None), out_axes=1)(dist._scale_diag, dist.loc, batch['actions'])
+            
             actor_loss = -(exp_a * log_prob_all).mean()
 
             actor_info = {
@@ -111,9 +128,16 @@ class GCIQLLeoAgent(flax.struct.PyTreeNode):
                 'bc_log_prob': log_prob_all.mean(),
             }
             if not self.config['discrete']:
+                # compute MSE
+                goal_indexes = jax.vmap(get_goal_index, (None, None, 0))(self.config["env_name"], self.config["leo_grid_size"], batch['actor_goals'][..., :2])
+
+                def _index_single_env_action(all_action, goal_index):
+                    return all_action[goal_index]
+                indexed_actions = jax.vmap(_index_single_env_action, (0, 0))(dist.mode(), goal_indexes)
+
                 actor_info.update(
                     {
-                        'mse': jnp.mean((dist.mode() - batch['actions']) ** 2),
+                        'mse': jnp.mean((indexed_actions - batch['actions']) ** 2),
                         'std': jnp.mean(dist.scale_diag),
                     }
                 )
@@ -255,6 +279,7 @@ class GCIQLLeoAgent(flax.struct.PyTreeNode):
             ex_actions: Example batch of actions. In discrete-action MDPs, this should contain the maximum action value.
             config: Configuration dictionary.
         """
+        print("Leo Agent received config = ", config)
         rng = jax.random.PRNGKey(seed)
         rng, init_rng = jax.random.split(rng, 2)
 
@@ -282,7 +307,8 @@ class GCIQLLeoAgent(flax.struct.PyTreeNode):
             layer_norm=config['layer_norm'],
             ensemble=False,
             gc_encoder=encoders.get('value'),
-            num_goals=num_goals
+            num_goals=num_goals,
+            sigmoid_output=(config['sigmoid_output'])
         )
 
         if config['discrete']:
@@ -372,7 +398,9 @@ def get_config():
             p_aug=0.0,  # Probability of applying image augmentation.
             frame_stack=ml_collections.config_dict.placeholder(int),  # Number of frames to stack.
 
-            leo_grid_size=8
+            leo_grid_size=8,
+            reward_mode='dense',
+            sigmoid_output=False
         )
     )
     return config

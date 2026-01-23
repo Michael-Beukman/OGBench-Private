@@ -5,16 +5,19 @@ import jax.numpy as jnp
 
 
 def get_min_and_max_env_coords(env_name):
-    if env_name == "antmaze-medium-navigate-v0":
-        # TODO
+    if env_name == "antmaze-medium-navigate-v0" or env_name == "pointmaze-medium-navigate-v0":
         # return jnp.array([0.0, 0.0]), jnp.array([32.0, 32.0])
+        return jnp.array([-4.0, -4.0]), jnp.array([24.0, 24.0])
+    if env_name == "antsoccer-arena-navigate-v0":
         return jnp.array([-4.0, -4.0]), jnp.array([24.0, 24.0])
     else:
         raise ValueError(f"Unknown environment name: {env_name}")
 
 def get_goal_indices(env_name):
-    if env_name == "antmaze-medium-navigate-v0":
+    if env_name == "antmaze-medium-navigate-v0" or env_name == "pointmaze-medium-navigate-v0":
         return jnp.array([0, 1]) # first two positions are X, Y
+    if env_name == "antsoccer-arena-navigate-v0":
+        return jnp.array([15, 16]) # ball X, Y positions
     else:
         raise ValueError(f"Unknown environment name: {env_name}")
 

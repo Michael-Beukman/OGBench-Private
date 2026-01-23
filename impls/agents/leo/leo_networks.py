@@ -294,6 +294,7 @@ class GCValueLeo(nn.Module):
     ensemble: bool = True
     gc_encoder: nn.Module = None
     num_goals: int = None
+    sigmoid_output: bool = False
 
     def setup(self):
         assert self.num_goals is not None
@@ -330,8 +331,10 @@ class GCValueLeo(nn.Module):
         # For LEO, we do not squeeze since the last dimension is a vector.
         v = self.value_net(inputs)
 
-        # v = jax.nn.sigmoid(v)
-        v = jnp.tanh(v)
+        if self.sigmoid_output:
+            v = jax.nn.sigmoid(v)
+        else:
+            v = jnp.tanh(v)
 
         return v
 
