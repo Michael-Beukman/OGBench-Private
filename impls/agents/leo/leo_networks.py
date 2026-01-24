@@ -294,7 +294,7 @@ class GCValueLeo(nn.Module):
     ensemble: bool = True
     gc_encoder: nn.Module = None
     num_goals: int = None
-    sigmoid_output: bool = False
+    activation_fn: bool = False
 
     def setup(self):
         assert self.num_goals is not None
@@ -330,11 +330,14 @@ class GCValueLeo(nn.Module):
 
         # For LEO, we do not squeeze since the last dimension is a vector.
         v = self.value_net(inputs)
-
-        if self.sigmoid_output:
+        if self.activation_fn == "sigmoid":
             v = jax.nn.sigmoid(v)
-        else:
+        elif self.activation_fn == "tanh":
             v = jnp.tanh(v)
+        elif self.activation_fn == "none":
+            return v
+        else:
+            raise ValueError(f"Unknown activation {self.activation_fn}")
 
         return v
 

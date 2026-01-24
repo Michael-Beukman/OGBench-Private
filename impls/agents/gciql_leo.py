@@ -50,6 +50,8 @@ class GCIQLLeoAgent(flax.struct.PyTreeNode):
         ].set(1.0)
         
         if self.config['reward_mode'] == 'sparse':
+            if self.config["gc_negative"]:
+                all_successes -= 1
             return all_successes
 
         prev_distances = jax.vmap(get_all_goal_distances, in_axes=(0, None))(
@@ -255,10 +257,7 @@ class GCIQLLeoAgent(flax.struct.PyTreeNode):
         assert len(goals.shape) == 1, "Must be a single goal"
         goal_index = get_goal_index(self.config["env_name"], self.config["leo_grid_size"], goals[:2])
 
-        def _index_single_env_action(all_action, goal_index):
-            return all_action[goal_index]
-        
-        actions = _index_single_env_action(actions, goal_index)
+        actions = actions[goal_index]
         if not self.config['discrete']:
             actions = jnp.clip(actions, -1, 1)
         return actions
@@ -308,7 +307,7 @@ class GCIQLLeoAgent(flax.struct.PyTreeNode):
             ensemble=False,
             gc_encoder=encoders.get('value'),
             num_goals=num_goals,
-            sigmoid_output=(config['sigmoid_output'])
+            activation_fn=(config['value_activation'])
         )
 
         if config['discrete']:
@@ -326,7 +325,8 @@ class GCIQLLeoAgent(flax.struct.PyTreeNode):
                 layer_norm=config['layer_norm'],
                 ensemble=True,
                 gc_encoder=encoders.get('critic'),
-                num_goals=num_goals
+                num_goals=num_goals,
+                activation_fn=config['value_activation']
             )
 
         if config['discrete']:
@@ -394,13 +394,14 @@ def get_config():
             actor_p_trajgoal=1.0,  # Probability of using a future state in the same trajectory as the actor goal.
             actor_p_randomgoal=0.0,  # Probability of using a random state as the actor goal.
             actor_geom_sample=False,  # Whether to use geometric sampling for future actor goals.
-            gc_negative=True,  # Whether to use '0 if s == g else -1' (True) or '1 if s == g else 0' (False) as reward.
+            # gc_negative=True,  # Whether to use '0 if s == g else -1' (True) or '1 if s == g else 0' (False) as reward.
+            gc_negative=False, # michael: change to false so sigmoid makes sense.
             p_aug=0.0,  # Probability of applying image augmentation.
             frame_stack=ml_collections.config_dict.placeholder(int),  # Number of frames to stack.
 
             leo_grid_size=8,
-            reward_mode='dense',
-            sigmoid_output=False
+            reward_mode='sparse',
+            value_activation="sigmoid"
         )
     )
     return config
